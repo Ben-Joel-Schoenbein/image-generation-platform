@@ -5,6 +5,7 @@ import hashlib
 import html
 import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -21,7 +22,7 @@ from urllib.parse import quote
 import httpx
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from pydantic import BaseModel, Field
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
 from PIL import Image
 from qwen_quality import qwen21_controls, validate_qwen21_selection, configure_workflow, prepare_prompt, validate_options
 # QWEN_RAPID_AIO_V19_INTEGRATION_V1
@@ -33,6 +34,7 @@ from generation_progress import JOBS, ProgressMonitor, comfy_get, progress_marku
 from fastapi.responses import JSONResponse
 # QWEN_21_QUALITY_UPGRADE_V1
 from starlette.middleware.sessions import SessionMiddleware
+from video_workflow import OUTPUT_NODE, VIDEO_SIZES, build_video_workflow
 
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
@@ -45,6 +47,11 @@ MAX_REFERENCES = 10
 MAX_REFERENCE_TOTAL_MB = int(os.getenv("MAX_REFERENCE_TOTAL_MB", "60"))
 MAX_PROMPT_CHARS = 2000
 GENERATION_LOCK = asyncio.Lock()
+VIDEO_ENABLED = os.getenv("VIDEO_ENABLED", "").lower() == "true"
+VIDEO_LORAS = tuple(dict.fromkeys(
+    name.strip() for name in os.getenv("VIDEO_LORAS", "").split(",") if name.strip().startswith("ltx25/")
+))
+LOG = logging.getLogger(__name__)
 
 
 def db():
@@ -78,6 +85,10 @@ def initialize():
         conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (LORA_CONFIG_KEY, json.dumps(parse_lora_config())))
         conn.execute("CREATE TABLE IF NOT EXISTS generations (id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, image_path TEXT NOT NULL, prompt TEXT NOT NULL, created_at INTEGER NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id))")
+        conn.execute("""CREATE TABLE IF NOT EXISTS videos (
+            id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, prompt TEXT NOT NULL,
+            created_at INTEGER NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id)
+        )""")
         if not conn.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone():
             conn.execute("INSERT INTO users(username,password_hash,is_admin) VALUES(?,?,1)", (username, hash_password(password)))
         defaults = {
@@ -126,6 +137,8 @@ def page(title: str, body: str, user=None, notice="", csrf_token="") -> HTMLResp
     nav = ""
     if user:
         nav = f'<div class="nav"><span>Signed in as <b>{html.escape(user["username"])}</b></span><a href="/">Gallery</a>'
+        if VIDEO_ENABLED:
+            nav += '<a href="/videos">Video</a>'
         if user["is_admin"]:
             nav += '<a href="/admin">Admin settings</a><a href="/admin/loras">LoRAs</a>'
         nav += '<form method="post" action="/logout"><input type="hidden" name="csrf_token" value="{{CSRF}}"><button class="link">Sign out</button></form></div>'
@@ -398,6 +411,10 @@ def check_policy(mode: str, prompt: str) -> str | None:
 
 
 async def wait_for_image(client: httpx.AsyncClient, prompt_id: str, timeout: int = 3600, progress=None):
+    return await wait_for_output(client, prompt_id, timeout, progress)
+
+
+async def wait_for_output(client, prompt_id, timeout, progress, *, video=False):
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         await asyncio.sleep(2)
@@ -409,7 +426,7 @@ async def wait_for_image(client: httpx.AsyncClient, prompt_id: str, timeout: int
             queue_response.raise_for_status()
             running = queue_response.json().get("queue_running", [])
             if any(isinstance(item, list) and len(item) > 1 and item[1] == prompt_id for item in running):
-                progress.update("processing", "The image worker is processing your request")
+                progress.update("processing", "ComfyUI is processing your request")
         status = data.get("status", {})
         if status.get("status_str") == "error":
             for event, details in status.get("messages", []):
@@ -417,13 +434,20 @@ async def wait_for_image(client: httpx.AsyncClient, prompt_id: str, timeout: int
                     raise RuntimeError("ComfyUI execution failed: " + str(details.get("exception_message", "Unknown error"))[:1100])
             raise RuntimeError("ComfyUI reported an error while running the workflow")
         outputs = data.get("outputs", {})
+        if video:
+            for output in outputs.get(OUTPUT_NODE, {}).get("images", []):
+                if output.get("type") == "output" and output.get("filename", "").lower().endswith(".mp4"):
+                    return output
+            if status.get("completed"):
+                raise RuntimeError("The workflow finished without an MP4 file.")
+            continue
         preview = outputs.get("900", {}).get("text", [])
         if progress and preview and isinstance(preview[0], str):
             progress.expanded_prompt = preview[0]
         for node in outputs.values():
             for image in node.get("images", []):
                 return image
-    raise TimeoutError("Image generation took too long. Check the model worker and try again.")
+    raise TimeoutError("Generation took too long. Check the model worker and try again.")
 
 
 @asynccontextmanager
@@ -490,7 +514,8 @@ async def home(request: Request, notice: str = "", error: str = ""):
     body = f'''<section class="card"><h2>Generate an image</h2><p class="muted">Prompts are checked against {blocked} admin-defined blocked phrase(s). Max prompt length: {html.escape(setting("max_prompt_chars", str(MAX_PROMPT_CHARS)))} characters.</p>{f'<p class="error">{html.escape(error)}</p>' if error else ''}<form id="generation-form" method="post" action="/generate" enctype="multipart/form-data"><input type="hidden" name="csrf_token" value="{csrf(request)}"><label>Mode<select name="mode">{modes}</select></label>{rapid_controls()}{qwen21_controls()}<label>Reference use<select name="edit_intent"><option value="edit">Edit the reference image</option><option value="recreate">Create a new depiction of referenced subjects</option></select></label><label>Output size<select name="quality"><option value="standard">Standard — about 1K</option><option value="high">High — about 2K (slower)</option></select></label><label>Prompt expansion<select name="prompt_expansion" id="prompt-expansion"><option value="off">Off</option><option value="standard" selected>Standard</option><option value="heretic">Heretic</option></select></label><p class="muted">Heretic uses the text or reference-image rewriter for the selected mode. Expansion adds waiting time. The expanded description appears below.</p><details id="expanded-prompt-panel" hidden><summary>Expanded description</summary><pre id="expanded-prompt-text" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></details><label>Seed (optional)<input type="number" name="seed" min="0" max="4294967295" placeholder="Leave empty for a random result"></label><p class="muted">For a new style or pose, choose a new depiction and describe what should stay recognizable. Reference output follows Image 1's aspect ratio; text output is square.</p><label>Description<textarea name="prompt" rows="4" maxlength="{html.escape(setting("max_prompt_chars", str(MAX_PROMPT_CHARS)))}" required placeholder="Describe the image or the change you want"></textarea></label><label>Reference images (1–10 for edit mode)<input id="references" type="file" name="references" accept="image/png,image/jpeg,image/webp" multiple></label><p class="muted">Use “Image 1”, “Image 2”, etc. in your prompt. {MAX_UPLOAD_MB} MB per image, {MAX_REFERENCE_TOTAL_MB} MB total.</p><ol id="reference-list"></ol><script>const picker=document.getElementById("references");picker.addEventListener("change",()=>{{const files=Array.from(picker.files);picker.setCustomValidity(files.length>10?"Choose at most 10 reference images":"");const list=document.getElementById("reference-list");list.replaceChildren();files.forEach((file,index)=>{{const row=document.createElement("li");row.textContent="Image "+(index+1)+": "+file.name;list.appendChild(row);}});}});</script><button id="generation-submit">Generate</button></form>{progress_markup()}</section>'''
     with db() as conn:
         rows = conn.execute("SELECT id,prompt,created_at FROM generations WHERE user_id=? ORDER BY created_at DESC LIMIT 24", (user["id"],)).fetchall()
-    images = "".join(f'<article><a href="/image/{row["id"]}"><img loading="lazy" src="/image/{row["id"]}"></a><small>{html.escape(row["prompt"][:160])}</small></article>' for row in rows)
+    animate = '<br><a href="/videos?image_id={}">Animate image</a>' if VIDEO_ENABLED else ""
+    images = "".join(f'<article><a href="/image/{row["id"]}"><img loading="lazy" src="/image/{row["id"]}"></a><small>{html.escape(row["prompt"][:160])}</small>{animate.format(row["id"])}</article>' for row in rows)
     body += f'<section class="card"><h2>Your recent images</h2><div id="generation-gallery" class="grid">{images or "<p class=muted>No images yet.</p>"}</div></section>'
     body += gallery_markup(csrf(request))
     return page("Home", body, user, notice, csrf(request))
@@ -747,6 +772,204 @@ async def get_image(request: Request, image_id: str):
     if not path.is_file():
         return Response(status_code=404)
     return Response(path.read_bytes(), media_type="image/png", headers={"Cache-Control": "private, no-store"})
+
+
+def video_path(user_id, clip_id):
+    return DATA_DIR / "videos" / str(user_id) / f"{clip_id}.mp4"
+
+
+async def send_video_webhook(clip_id):
+    url = os.getenv("VIDEO_WEBHOOK_URL", "").strip()
+    token = os.getenv("VIDEO_WEBHOOK_TOKEN", "")
+    if not url or not token:
+        return
+    try:
+        async with httpx.AsyncClient(timeout=5) as client:
+            response = await client.post(url, headers={"X-Studio-Token": token}, json={
+                "event": "video.completed", "id": clip_id, "path": f"/videos/{clip_id}/file",
+            })
+            response.raise_for_status()
+    except httpx.HTTPError:
+        LOG.warning("Video completion webhook failed for clip %s", clip_id)
+
+
+async def render_video(prompt, duration, layout, reference, lora, strength, dest, progress):
+    progress.update("waiting", "Waiting for the shared GPU")
+    async with GENERATION_LOCK:
+        progress.update("preparing", "Preparing video workflow")
+        async with httpx.AsyncClient(timeout=30) as client:
+            reference_name = None
+            if reference:
+                response = await client.post(f"{COMFY_URL}/upload/image", files={
+                    "image": (reference.filename, reference.raw, reference.content_type),
+                })
+                response.raise_for_status()
+                upload = response.json()
+                reference_name = "/".join(filter(None, (upload.get("subfolder"), upload["name"])))
+            workflow = build_video_workflow(prompt, duration, layout, reference_name, lora, strength)
+            info = await comfy_get(client, f"{COMFY_URL}/object_info", job=progress)
+            info.raise_for_status()
+            validate_workflow(workflow, info.json())
+            async with ProgressMonitor(COMFY_URL, workflow, progress) as monitor:
+                queued = await client.post(
+                    f"{COMFY_URL}/prompt", json={"prompt": workflow, "client_id": monitor.client_id}
+                )
+                if queued.is_error:
+                    raise RuntimeError(comfy_error(queued))
+                prompt_id = queued.json()["prompt_id"]
+                monitor.bind(prompt_id)
+                output = await wait_for_output(client, prompt_id, 3600, progress, video=True)
+            progress.update("saving", "Saving your video")
+            params = {name: output[name] for name in ("filename", "subfolder", "type")}
+            async with client.stream("GET", f"{COMFY_URL}/view", params=params) as media:
+                media.raise_for_status()
+                with dest.open("wb") as file:
+                    async for chunk in media.aiter_bytes():
+                        file.write(chunk)
+                if dest.stat().st_size == 0:
+                    raise RuntimeError("ComfyUI returned an empty MP4 file.")
+
+
+@app.get("/videos", response_class=HTMLResponse)
+async def videos(request: Request, image_id: str = ""):
+    if not VIDEO_ENABLED:
+        return Response(status_code=404)
+    user = current_user(request)
+    if not user:
+        return RedirectResponse("/login", status_code=303)
+    with db() as conn:
+        reference = conn.execute(
+            "SELECT id, prompt FROM generations WHERE id=? AND user_id=?", (image_id, user["id"])
+        ).fetchone() if image_id else None
+        rows = conn.execute(
+            "SELECT id, prompt FROM videos WHERE user_id=? ORDER BY created_at DESC LIMIT 24",
+            (user["id"],),
+        ).fetchall()
+    if image_id and not reference:
+        return Response(status_code=404)
+    upload_field = '<label>Start image (optional)<input type="file" name="start_image" accept="image/png,image/jpeg,image/webp"></label>'
+    if reference:
+        ref_id = html.escape(reference["id"], quote=True)
+        upload_field = (f'<input type="hidden" name="image_id" value="{ref_id}">'
+                        f'<p>Using <a href="/image/{ref_id}">your selected gallery image</a> as the start frame. '
+                        '<a href="/videos">Remove</a></p>')
+    lora_controls = ""
+    if VIDEO_LORAS:
+        options = "".join(f'<option>{html.escape(name)}</option>' for name in VIDEO_LORAS)
+        lora_controls = (f'<label>LoRA<select name="lora"><option value="">None</option>{options}</select></label>'
+                         '<label>LoRA strength<input type="number" name="strength" value="1" min="0" max="2" step="0.05"></label>')
+    clips = "".join(
+        f'<article><video controls preload="none" style="width:100%" src="/videos/{row["id"]}/file"></video>'
+        f'<p>{html.escape(row["prompt"][:160])}</p>'
+        f'<a download href="/videos/{row["id"]}/file">Download MP4</a></article>'
+        for row in rows
+    )
+    token = csrf(request)
+    body = f"""<section class="card"><h2>Generate a video</h2>
+<p class="muted">LTX‑2.5 creates video and synchronized audio. Add a start image to animate it.</p>
+<form id="generation-form" method="post" action="/video-jobs" data-result="video" enctype="multipart/form-data">
+<input type="hidden" name="csrf_token" value="{token}">
+<label>Description<textarea name="prompt" rows="4" required maxlength="{MAX_PROMPT_CHARS}"></textarea></label>
+{upload_field}
+<label>Length<select name="duration"><option value="3">3 seconds</option><option value="5">5 seconds</option></select></label>
+<label>Aspect ratio<select name="layout"><option value="landscape">Landscape</option>
+<option value="portrait">Portrait</option><option value="square">Square</option></select></label>
+{lora_controls}<button id="generation-submit">Generate</button>
+</form>{progress_markup(video=True)}</section>
+<section class="card"><h2>Your recent videos</h2><div class="grid">{clips or '<p>No videos yet.</p>'}</div></section>"""
+    return page("Video", body, user, csrf_token=token)
+
+
+@app.post("/video-jobs")
+async def create_video_job(
+    request: Request, prompt: str = Form(...), csrf_token: str = Form(...),
+    generation_job_id: str = Form(...), layout: str = Form("landscape"), duration: int = Form(3),
+    start_image: UploadFile | None = File(None), image_id: str = Form(""),
+    lora: str = Form(""), strength: float = Form(1.0),
+):
+    try:
+        if not VIDEO_ENABLED:
+            return JSONResponse({"error": "Video generation is disabled."}, status_code=404)
+        user = current_user(request)
+        if not user:
+            return JSONResponse({"error": "Sign in again before generating."}, status_code=401)
+        verify_csrf(request, csrf_token)
+        prompt = prompt.strip()
+        has_upload = bool(start_image and start_image.filename)
+        policy_error = check_policy("edit" if has_upload or image_id else "text", prompt)
+        if policy_error:
+            raise ValueError(policy_error)
+        if duration not in {3, 5} or layout not in VIDEO_SIZES:
+            raise ValueError("Choose a supported video length and aspect ratio.")
+        if (lora and lora not in VIDEO_LORAS) or not 0 <= strength <= 2:
+            raise ValueError("Choose a configured video LoRA with a strength between 0 and 2.")
+        if has_upload and image_id:
+            raise ValueError("Choose one start image.")
+        existing = JOBS.get(generation_job_id, user["id"]) or JOBS.active(user["id"])
+        if existing:
+            return JSONResponse({"job": existing.snapshot()}, status_code=202)
+        reference = None
+        if has_upload:
+            reference = validate_reference(await start_image.read(MAX_UPLOAD_MB * 1024 * 1024 + 1))
+        elif image_id:
+            with db() as conn:
+                row = conn.execute(
+                    "SELECT image_path FROM generations WHERE id=? AND user_id=?", (image_id, user["id"])
+                ).fetchone()
+            if not row:
+                return JSONResponse({"error": "Start image unavailable."}, status_code=404)
+            try:
+                with Path(row["image_path"]).open("rb") as file:
+                    reference = validate_reference(file.read(MAX_UPLOAD_MB * 1024 * 1024 + 1))
+            except FileNotFoundError:
+                return JSONResponse({"error": "Start image unavailable."}, status_code=404)
+        job, created = JOBS.create(user["id"], generation_job_id)
+        if created:
+            async def operation(progress):
+                clip_id = uuid.uuid4().hex
+                dest = video_path(user["id"], clip_id)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                temporary = dest.with_suffix(".part")
+                try:
+                    await render_video(prompt, duration, layout, reference, lora, strength, temporary, progress)
+                    temporary.replace(dest)
+                    try:
+                        with db() as conn:
+                            conn.execute("INSERT INTO videos VALUES (?,?,?,?)",
+                                         (clip_id, user["id"], prompt, int(time.time())))
+                    except Exception:
+                        dest.unlink(missing_ok=True)
+                        raise
+                finally:
+                    temporary.unlink(missing_ok=True)
+                await send_video_webhook(clip_id)
+                return f"/videos/{clip_id}/file"
+
+            job.label = "Waiting for the shared GPU"
+            JOBS.launch(job, operation)
+        return JSONResponse({"job": job.snapshot()}, status_code=202)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=getattr(exc, "status_code", 400))
+    finally:
+        if start_image:
+            await start_image.close()
+
+
+@app.get("/videos/{clip_id}/file")
+async def get_video(request: Request, clip_id: str):
+    if not VIDEO_ENABLED:
+        return Response(status_code=404)
+    user = current_user(request)
+    if not user:
+        return Response(status_code=401)
+    with db() as conn:
+        row = conn.execute("SELECT id FROM videos WHERE id=? AND user_id=?", (clip_id, user["id"])).fetchone()
+    if not row:
+        return Response(status_code=404)
+    path = video_path(user["id"], row["id"])
+    if not path.is_file():
+        return Response(status_code=404)
+    return FileResponse(path, media_type="video/mp4", headers={"Cache-Control": "private, no-store"})
 
 
 @app.get("/admin", response_class=HTMLResponse)

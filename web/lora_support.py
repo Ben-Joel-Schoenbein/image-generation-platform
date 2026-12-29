@@ -117,6 +117,8 @@ def catalog_from_schema(schema):
 def catalog_items(names, config):
     result = []
     for name in names:
+        if name.split("/", 1)[0].casefold() == "ltx25":
+            continue
         item = config["overrides"].get(name, {"enabled": True, "strength": config["default_strength"]})
         models = assigned_models(name, item)
         family = "qwen21" if models == ["qwen21"] else "mixed" if "qwen21" in models else "qwen_edit"

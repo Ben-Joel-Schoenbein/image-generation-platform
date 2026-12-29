@@ -7,7 +7,7 @@ COPY rapid_aio.py .
 COPY lora_support.py lora_defaults.json .
 COPY heretic_client.py .
 COPY heretic_prompts ./heretic_prompts
-COPY app.py .
+COPY app.py video_workflow.py .
 COPY image_gallery.py gallery.js gallery.css .
 COPY generation_progress.py progress.js progress.css .
 COPY qwen_quality.py .

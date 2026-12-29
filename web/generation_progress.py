@@ -50,7 +50,7 @@ class GenerationJob:
     def finish(self, result_url=None, error=None):
         self.state = "error" if error else "done"
         self.stage = self.state
-        self.label = "Generation failed" if error else "Image ready"
+        self.label = "Generation failed" if error else "Generation ready"
         self.percent = None if error else 100
         self.detail = ""
         self.result_url, self.error = result_url, error
@@ -263,14 +263,16 @@ class ProgressMonitor:
                 await asyncio.sleep(2)
 
 
-def progress_markup():
-    return '''<link rel="stylesheet" href="/generation-assets/progress.css">
+def progress_markup(video=False):
+    media = ('<video id="generation-result" controls preload="metadata" style="width:100%" hidden></video>'
+             if video else '<img id="generation-result" hidden alt="Generated image">')
+    return f'''<link rel="stylesheet" href="/generation-assets/progress.css">
 <section id="generation-progress" hidden aria-labelledby="generation-label">
 <div class="progress-heading"><strong id="generation-label">Preparing…</strong><span id="generation-time">0:00</span></div>
-<progress id="generation-bar" max="100" aria-label="Image generation progress"></progress>
+<progress id="generation-bar" max="100" aria-label="Generation progress"></progress>
 <p id="generation-detail" class="muted"></p><p id="generation-message" role="status" aria-live="polite"></p>
-<a id="generation-result-link" hidden>Open generated image</a>
-<img id="generation-result" hidden alt="Generated image">
+<a id="generation-result-link" {'download' if video else ''} hidden>{'Download MP4' if video else 'Open generated image'}</a>
+{media}
 </section><script src="/generation-assets/progress.js" defer></script>'''
 
 

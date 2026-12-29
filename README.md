@@ -129,6 +129,30 @@ The frontend talks to Apollo Server at `https://LIBRARY_DOMAIN/graphql`. The API
 
 The database creates its tables on first startup. No SQL setup is required. If you later want per-friend access, sharing links, image import from the generator, tags, or comic-reader navigation, those can be added to the GraphQL schema and UI.
 
+## Local video generation (optional)
+
+Video uses LTX-2.5 22B Distilled with a single-stage INT8 workflow. It accepts a text prompt alone, a prompt and an uploaded start image, or a prompt and one of your private gallery images. It produces 3- or 5-second MP4s with synchronized audio. Video jobs share the existing ComfyUI queue. Uploads and finished clips use the generator account, and the same prompt rules apply.
+
+Before enabling it, check the OpenStack GPU and free disk space. [Lightricks' documented baseline](https://docs.ltx.io/open-source-model/getting-started/system-requirements/) is 32 GB of VRAM and 100 GB of free storage. Actual usage depends on the workflow, GPU, and offloading. Start with a 3-second clip when checking a server for the first time.
+
+1. Accept the model terms on the [LTX-2.5 model page](https://huggingface.co/Lightricks/LTX-2.5) and authenticate the Hugging Face CLI using `hf auth login`.
+2. From the project root, download the four weights into the existing ComfyUI model mount.
+
+   ```bash
+   hf download Lightricks/LTX-2.5 \
+     diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors \
+     text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors \
+     vae/ltx-2.5-video-vae-bf16.safetensors \
+     vae/ltx-2.5-audio-vae-bf16.safetensors \
+     --local-dir models
+   ```
+
+3. Set `VIDEO_ENABLED=true` in the existing `.env` and run `sudo docker compose up -d --build web`. Open **Video** in the generator. Files shown there are stored under `data/videos/`, and ComfyUI also keeps its own output under `comfy-output/studio-video/`.
+
+For standard LoRAs explicitly compatible with this checkpoint, place files in `models/loras/ltx25/` and list the ComfyUI-relative paths in `.env`, for example `VIDEO_LORAS=ltx25/style.safetensors,ltx25/motion.safetensors`. The form allows one adapter per clip. [Lightricks' compatibility guide](https://docs.ltx.io/open-source-model/usage-guides/lo-ra/) explains checkpoint compatibility. IC-LoRAs require task-specific graphs.
+
+To notify a self-hosted n8n instance, add a POST Webhook node with **Header Auth** and set its credential header name to `X-Studio-Token`. Set `VIDEO_WEBHOOK_TOKEN` to the same secret and `VIDEO_WEBHOOK_URL` to the published production webhook URL reachable from the web container. Use the private Docker address when n8n shares the network. The event sends `event` (`video.completed`), `id`, and `path`. To link to a clip, prepend the generator origin to `path`. The clip still requires the owner's session. The hook runs after the clip is saved and its failure is logged independently.
+
 ## Current model workflows
 
 Both `workflows/text2img.api.json` and `workflows/img2img.api.json` use Qwen-Image-2.1. Rapid AIO builds its workflow in `web/rapid_aio.py`. The setup installs:

@@ -12,7 +12,10 @@
   const timer = document.getElementById('generation-time');
   const result = document.getElementById('generation-result');
   const resultLink = document.getElementById('generation-result-link');
-  const storageKey = 'image-studio-generation';
+  const video = form.dataset.result === 'video';
+  const resultPattern = video ? /^\/videos\/[a-f0-9]{32}\/file$/ : /^\/image\/[a-f0-9]{32}$/;
+  const submitUrl = video ? '/video-jobs' : '/generation-jobs';
+  const storageKey = video ? 'image-studio-video-generation' : 'image-studio-generation';
   let busy = false, snapshot = null, observed = Date.now();
   let attempt = 0;
   function remember(id) { try { sessionStorage.setItem(storageKey, id); } catch (_) {} }
@@ -42,7 +45,7 @@
     setBusy(!terminal);
     if (terminal) {
       forget();
-      if (job.state === 'done' && /^\/image\/[a-f0-9]{32}$/.test(job.result_url || '')) {
+      if (job.state === 'done' && resultPattern.test(job.result_url || '')) {
         result.src = job.result_url; result.hidden = false;
         resultLink.href = job.result_url; resultLink.hidden = false;
         message.textContent = 'Saved to your gallery.';
@@ -109,7 +112,7 @@
     payload.set('generation_job_id', id);
     remember(id);
     try {
-      const data = await read('/generation-jobs', {method: 'POST', body: payload});
+      const data = await read(submitUrl, {method: 'POST', body: payload});
       if (token !== attempt) return;
       remember(data.job.id); draw(data.job);
       if (busy) await poll(data.job.id, token);
