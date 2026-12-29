@@ -144,7 +144,9 @@ def test_migrated_defaults_seed_database_only_once(studio, monkeypatch, tmp_path
     assert lora.read_config(studio.db)["overrides"]["manual.safetensors"]["strength"] == 0.45
 
 
-def test_settings_page_saves_per_file_strengths_and_retains_missing(studio, monkeypatch):
+def test_settings_page_saves_per_file_strengths_and_retains_missing(studio, monkeypatch, tmp_path):
+    # Start with empty overrides regardless of the shipped LoRA presets.
+    monkeypatch.setattr(lora, "DEFAULTS_PATH", tmp_path / "lora_defaults.json")
     names = ["a.safetensors", "sub/b.safetensors"]
     graphs, _ = install_comfy_mock(studio, monkeypatch, names)
     with TestClient(studio.app) as client:

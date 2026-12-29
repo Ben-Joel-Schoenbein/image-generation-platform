@@ -106,7 +106,7 @@ def test_only_requested_nsfw_variant_and_qwen_remain_available():
 @pytest.mark.parametrize("mode", ["text", "edit"])
 def test_standard_expansion_and_prompt_preview_use_the_rapid_encoder(studio, model, mode):
     uploads = [{"name": "ref.png"}] if mode == "edit" else []
-    template = studio.build_workflow(json.loads((studio.WORKFLOW_EDIT if uploads else studio.WORKFLOW_TEXT).read_text()), uploads, "original")
+    template = studio.build_workflow(json.loads((studio.WORKFLOW_EDIT if uploads else studio.WORKFLOW_TEXT).read_text(encoding="utf-8")), uploads, "original")
     graph = rapid.build_rapid_workflow(mode, uploads, "original", seed=42, enhancer_template=template, model=model)
     heretic.capture_prompt(graph, model)
     assert graph["3"]["inputs"]["prompt"] == ["900", 0]
@@ -122,7 +122,7 @@ def install_comfy_mock(studio, monkeypatch, lora_names=()):
     graphs, uploads = [], []
     schema = {}
     for path in (studio.WORKFLOW_TEXT, studio.WORKFLOW_EDIT):
-        for node in json.loads(path.read_text()).values():
+        for node in json.loads(path.read_text(encoding="utf-8")).values():
             schema[node["class_type"]] = {"input": {"required": {}}}
     for kind in ("CheckpointLoaderSimple", "EmptySD3LatentImage", "StudioRapidAIOTextEncode", "TextEncodeQwenImageEditPlus", "KSampler", "VAEDecode", "SaveImage", "StudioCapturePrompt", "LoadImage", "ModelSamplingAuraFlow", "CFGNorm"):
         schema[kind] = {"input": {"required": {}}}

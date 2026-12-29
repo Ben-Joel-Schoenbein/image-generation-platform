@@ -364,13 +364,13 @@ async def render_image(mode: str, prompt: str, references: list[ReferenceImage] 
                 if references:
                     with Image.open(io.BytesIO(references[0].raw)) as first_image:
                         source_size = first_image.size
-                enhancer_template = build_workflow(json.loads(workflow_path.read_text()), uploads, prompt) if enhance_prompt else None
+                enhancer_template = build_workflow(json.loads(workflow_path.read_text(encoding="utf-8")), uploads, prompt) if enhance_prompt else None
                 builder = build_edit2511_workflow if is_edit2511_model(model) else build_rapid_workflow
                 steps = edit_steps if is_edit2511_model(model) else rapid_steps
                 workflow = builder(mode, uploads, prompt, quality, seed, steps,
                                    source_size, enhancer_template, model=model, loras=loras)
             else:
-                workflow = build_workflow(json.loads(workflow_path.read_text()), uploads, prompt)
+                workflow = build_workflow(json.loads(workflow_path.read_text(encoding="utf-8")), uploads, prompt)
                 workflow = configure_workflow(workflow, prompt, quality, enhance_prompt, seed, qwen_sampler=qwen_sampler, qwen_scheduler=qwen_scheduler, qwen_text_encoder=qwen_text_encoder)
                 workflow = apply_loras(workflow, loras, model_node="4")
             if selection == 'standard':

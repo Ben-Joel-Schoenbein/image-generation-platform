@@ -48,7 +48,7 @@ def safe_path(root, relative):
 
 
 def load_manifest():
-    manifest = json.loads((HERE / "model-manifest.json").read_text())
+    manifest = json.loads((HERE / "model-manifest.json").read_text(encoding="utf-8"))
     if manifest.get("version") != 1 or not manifest.get("files"):
         raise ValueError("Invalid model manifest")
     seen = set()
@@ -111,13 +111,13 @@ def project_check(root, manifest):
         if not safe_path(root, name).is_file(): raise ValueError("Required current repository file missing: " + name)
     known = {item["destination"] for item in manifest["files"]}
     for name in ["text2img.api.json", "img2img.api.json"]:
-        workflow = json.loads((root / "workflows" / name).read_text())
+        workflow = json.loads((root / "workflows" / name).read_text(encoding="utf-8"))
         for node in workflow.values():
             for key, folder in MODEL_KEYS.items():
                 filename = node.get("inputs", {}).get(key)
                 if isinstance(filename, str) and "models/" + folder + "/" + filename not in known:
                     raise ValueError("Workflow uses a model not covered by this setup: " + filename)
-    source = ast.parse((root / "web/rapid_aio.py").read_text())
+    source = ast.parse((root / "web/rapid_aio.py").read_text(encoding="utf-8"))
     model = next((node.value.value for node in source.body if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and any(isinstance(t, ast.Name) and t.id == "MODEL_FILE" for t in node.targets)), None)
     if "models/checkpoints/" + str(model) not in known: raise ValueError("Rapid checkpoint differs from the setup manifest")
     variants = next((ast.literal_eval(node.value) for node in source.body
@@ -139,7 +139,7 @@ def project_check(root, manifest):
     for key, folder in (("EDIT2511_TEXT_ENCODER", "text_encoders"), ("EDIT2511_VAE", "vae")):
         if "models/" + folder + "/" + str(constants.get(key)) not in known:
             raise ValueError("Edit 2511 dependency differs from the setup manifest: " + key)
-    quality_source = ast.parse((root / "web/qwen_quality.py").read_text())
+    quality_source = ast.parse((root / "web/qwen_quality.py").read_text(encoding="utf-8"))
     encoders = next((ast.literal_eval(node.value) for node in quality_source.body
                      if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "QWEN21_TEXT_ENCODERS" for t in node.targets)), None)
     if not isinstance(encoders, dict) or set(encoders) != {"bf16", "int8_convrot"}:
@@ -148,7 +148,7 @@ def project_check(root, manifest):
         if "models/text_encoders/" + filename not in known:
             raise ValueError("Qwen 2.1 encoder differs from the setup manifest: " + filename)
     preset = configparser.ConfigParser(interpolation=None)
-    preset.read_string("[global]\n" + (root/"prompt-enhancer/models.ini").read_text())
+    preset.read_string("[global]\n" + (root/"prompt-enhancer/models.ini").read_text(encoding="utf-8"))
     for kind in ["pe-t2i", "pe-i2i"]:
         for key in ["model"] + (["mmproj"] if kind == "pe-i2i" else []):
             value = preset.get(kind, key, fallback="")
@@ -228,7 +228,7 @@ def hash_password(docker, password):
 
 def prepare_env(root, args, docker):
     env_path = safe_path(root, ".env")
-    text = env_path.read_text() if env_path.exists() else (root / ".env.example").read_text()
+    text = env_path.read_text(encoding="utf-8") if env_path.exists() else (root / ".env.example").read_text(encoding="utf-8")
     values, changes, credentials = read_env(text), {}, []
     if (root/"data/studio.sqlite3").exists() and (not env_path.exists() or placeholder(values.get("ADMIN_PASSWORD", ""))):
         raise ValueError("Existing generator data detected. Restore the original .env before setting up the server")
@@ -286,7 +286,7 @@ def compose_config(docker, root, env_text, files):
     fd, temporary = tempfile.mkstemp(prefix=".studio-setup-env-", dir=root)
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as stream: stream.write(env_text)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream: stream.write(env_text)
         command = docker + ["compose", "--env-file", temporary]
         for name in files: command.extend(["-f", name])
         result = subprocess.run(command + ["config", "--format", "json"], cwd=root, capture_output=True, text=True)
@@ -369,11 +369,11 @@ def install_prompts(root):
 
 def save_configuration(root, before, after, credentials):
     path = safe_path(root, ".env")
-    if path.exists() and path.read_text() != before: raise ValueError(".env changed during setup; not overwritten")
+    if path.exists() and path.read_text(encoding="utf-8") != before: raise ValueError(".env changed during setup; not overwritten")
     credentials_path = safe_path(root, "setup-credentials.txt")
     if credentials and credentials_path.exists(): raise ValueError("setup-credentials.txt already exists; move it aside before generating new passwords")
     ignore_path = safe_path(root, ".gitignore")
-    ignore = ignore_path.read_text() if ignore_path.exists() else ""
+    ignore = ignore_path.read_text(encoding="utf-8") if ignore_path.exists() else ""
     for name in ["/.env", "/.env.setup-backup-*", "/setup-credentials.txt", "/web/heretic_prompts/", "/models/"]:
         if name not in ignore.splitlines(): ignore = ignore.rstrip() + "\n" + name + "\n"
     atomic_write(ignore_path, ignore.encode())

@@ -47,7 +47,7 @@ def test_render_keeps_references_expansion_loras_and_selected_encoder(studio, mo
 
 
 def test_defaults_preserve_installed_sampling_and_input_template(studio):
-    graph = studio.build_workflow(json.loads(studio.WORKFLOW_TEXT.read_text()), [], "test")
+    graph = studio.build_workflow(json.loads(studio.WORKFLOW_TEXT.read_text(encoding="utf-8")), [], "test")
     graph["6"]["inputs"].update(sampler_name="dpmpp_2m", scheduler="karras")
     before = copy.deepcopy(graph)
     result = quality.configure_workflow(graph, "test", "standard", True, 42)

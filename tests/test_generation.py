@@ -55,7 +55,7 @@ def schema_for(workflow):
 
 @pytest.mark.parametrize("count", [1, 3, 10])
 def test_workflow_keeps_every_reference_and_prunes_unused_inputs(studio, count):
-    template = json.loads(studio.WORKFLOW_EDIT.read_text())
+    template = json.loads(studio.WORKFLOW_EDIT.read_text(encoding="utf-8"))
     uploads = [{"name": f"reference-{i}.png", "subfolder": "batch"} for i in range(count)]
     workflow = studio.build_workflow(template, uploads, "combine all images")
     loads = [node for node in workflow.values() if node["class_type"] == "LoadImage"]
@@ -72,7 +72,7 @@ def test_workflow_keeps_every_reference_and_prunes_unused_inputs(studio, count):
 
 
 def test_missing_qwen21_reports_exact_model_path(studio):
-    workflow = studio.build_workflow(json.loads(studio.WORKFLOW_TEXT.read_text()), [], "a landscape")
+    workflow = studio.build_workflow(json.loads(studio.WORKFLOW_TEXT.read_text(encoding="utf-8")), [], "a landscape")
     schema = schema_for(workflow)
     schema["UNETLoader"]["input"]["required"]["unet_name"] = [[]]
     with pytest.raises(RuntimeError, match="models/diffusion_models/qwen_image_2.1_bf16.safetensors"):
@@ -89,8 +89,8 @@ def test_missing_custom_node_and_comfy_400_details(studio):
 
 def install_comfy_mock(studio, monkeypatch, reject=False):
     calls = []
-    text = json.loads(studio.WORKFLOW_TEXT.read_text())
-    edit = json.loads(studio.WORKFLOW_EDIT.read_text())
+    text = json.loads(studio.WORKFLOW_TEXT.read_text(encoding="utf-8"))
+    edit = json.loads(studio.WORKFLOW_EDIT.read_text(encoding="utf-8"))
     schema = schema_for(text) | schema_for(edit)
     class Monitor:
         client_id = "test-client"
