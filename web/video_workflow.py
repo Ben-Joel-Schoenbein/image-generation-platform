@@ -11,8 +11,13 @@ OUTPUT_NODE = "23"
 VIDEO_SIZES = {"landscape": (640, 384), "portrait": (384, 640), "square": (512, 512)}
 
 
-def build_video_workflow(prompt, duration, layout, reference=None, lora="", strength=1.0):
-    width, height = VIDEO_SIZES[layout]
+DETAIL_SIZES = {"landscape": (960, 544), "portrait": (544, 960), "square": (736, 736)}
+DURATIONS = (3, 5, 8, 10, 12)
+
+
+def build_video_workflow(prompt, duration, layout, reference=None, adapters=(), quality="standard"):
+    sizes = {"standard": VIDEO_SIZES, "detail": DETAIL_SIZES}[quality]
+    width, height = sizes[layout]
     frames = duration * 24 + 1
     graph = {}
 
@@ -36,8 +41,8 @@ def build_video_workflow(prompt, duration, layout, reference=None, lora="", stre
     audio = add("12", "LTXVEmptyLatentAudio", audio_vae=audio_vae, frames_number=frames,
                 frame_rate=24, batch_size=1)
     latent = add("13", "LTXVConcatAVLatent", video_latent=video, audio_latent=audio)
-    if lora:
-        model = add("14", "LoraLoaderModelOnly", model=model, lora_name=lora, strength_model=strength)
+    for index, (lora, strength) in enumerate(adapters):
+        model = add(str(25 + index), "LoraLoaderModelOnly", model=model, lora_name=lora, strength_model=strength)
     guider = add("15", "LTXVDualCFGGuider", model=model, positive=conditioning,
                  negative=["7", 1], video_cfg=1.0, audio_cfg=1.0)
     noise = add("16", "RandomNoise", noise_seed=secrets.randbits(32))

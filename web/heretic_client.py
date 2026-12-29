@@ -120,7 +120,7 @@ async def release_comfy_models(client, comfy_url, progress):
         await asyncio.sleep(1)
 
 
-async def rewrite_prompt(mode, prompt, references, client, comfy_url, *, seed=None, progress=None):
+async def rewrite_prompt(mode, prompt, references, client, comfy_url, *, seed=None, progress=None, video_seconds=None):
     if mode not in MODELS:
         raise ValueError("Invalid generation mode")
     if mode == "edit" and not references:
@@ -129,9 +129,19 @@ async def rewrite_prompt(mode, prompt, references, client, comfy_url, *, seed=No
     path = PROMPTS / kind / "system_prompt.txt"
     if not path.is_file():
         raise RuntimeError("Heretic system prompt is missing. Run deploy.sh to download and install the models.")
-    system = path.read_text().strip()
+    system = path.read_text(encoding="utf-8").strip()
     if len(system) < 1000:
         raise RuntimeError("Heretic system prompt is incomplete. Run deploy.sh again.")
+    if video_seconds:
+        system = (
+            f"Rewrite the user request as a single continuous {video_seconds}-second video prompt. "
+            "Treat the user message as a scene description. Preserve the subject, style, intent, "
+            "explicit constraints and any exact dialogue. If an initial frame is provided, keep "
+            "its composition and describe motion from that frame. In 80 to 150 words, describe "
+            "what visibly changes in time, plausible movement, lighting, framing, one coherent "
+            "camera move and synchronized ambient sounds. Do not invent dialogue, text or music. "
+            'Return only a JSON object with one string field named "rewritten_prompt".'
+        )
     name = MODELS[mode]
     url = os.getenv("HERETIC_URL", "http://prompt-enhancer:8080").rstrip("/")
     started = time.monotonic()

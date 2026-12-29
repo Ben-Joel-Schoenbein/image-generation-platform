@@ -7,7 +7,6 @@ services:
     environment:
       DATA_DIR: /data
       VIDEO_ENABLED: ${VIDEO_ENABLED:-false}
-      VIDEO_LORAS: ${VIDEO_LORAS:-}
       VIDEO_WEBHOOK_URL: ${VIDEO_WEBHOOK_URL:-}
       VIDEO_WEBHOOK_TOKEN: ${VIDEO_WEBHOOK_TOKEN:-}
       COMFY_URL: http://comfyui:8188
@@ -22,6 +21,7 @@ services:
       DISCORD_BOT_SECRET: ${DISCORD_BOT_SECRET:-}
     volumes:
       - ./data:/data
+      - ./models/loras/ltx25:/video-loras
       - ./workflows:/workflows:ro
     expose:
       - "8000"

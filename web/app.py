@@ -12,6 +12,7 @@ import secrets
 import sqlite3
 import time
 import uuid
+import video_loras
 # IMAGE_STUDIO_IMAGE_DELETE_V1
 from image_gallery import gallery_markup, install_gallery_routes
 from contextlib import asynccontextmanager
@@ -34,7 +35,7 @@ from generation_progress import JOBS, ProgressMonitor, comfy_get, progress_marku
 from fastapi.responses import JSONResponse
 # QWEN_21_QUALITY_UPGRADE_V1
 from starlette.middleware.sessions import SessionMiddleware
-from video_workflow import OUTPUT_NODE, VIDEO_SIZES, build_video_workflow
+from video_workflow import DURATIONS, OUTPUT_NODE, VIDEO_SIZES, build_video_workflow
 
 
 DATA_DIR = Path(os.getenv("DATA_DIR", "/data"))
@@ -48,9 +49,6 @@ MAX_REFERENCE_TOTAL_MB = int(os.getenv("MAX_REFERENCE_TOTAL_MB", "60"))
 MAX_PROMPT_CHARS = 2000
 GENERATION_LOCK = asyncio.Lock()
 VIDEO_ENABLED = os.getenv("VIDEO_ENABLED", "").lower() == "true"
-VIDEO_LORAS = tuple(dict.fromkeys(
-    name.strip() for name in os.getenv("VIDEO_LORAS", "").split(",") if name.strip().startswith("ltx25/")
-))
 LOG = logging.getLogger(__name__)
 
 
@@ -141,6 +139,8 @@ def page(title: str, body: str, user=None, notice="", csrf_token="") -> HTMLResp
             nav += '<a href="/videos">Video</a>'
         if user["is_admin"]:
             nav += '<a href="/admin">Admin settings</a><a href="/admin/loras">LoRAs</a>'
+            if VIDEO_ENABLED:
+                nav += '<a href="/admin/video-loras">Video LoRAs</a>'
         nav += '<form method="post" action="/logout"><input type="hidden" name="csrf_token" value="{{CSRF}}"><button class="link">Sign out</button></form></div>'
     notice_html = f'<p class="notice">{html.escape(notice)}</p>' if notice else ""
     doc = f'''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)} · Image Studio</title>
@@ -793,11 +793,19 @@ async def send_video_webhook(clip_id):
         LOG.warning("Video completion webhook failed for clip %s", clip_id)
 
 
-async def render_video(prompt, duration, layout, reference, lora, strength, dest, progress):
+async def render_video(prompt, duration, layout, reference, adapters, dest, progress, *, quality="standard", expansion="off", triggers=()):
     progress.update("waiting", "Waiting for the shared GPU")
     async with GENERATION_LOCK:
         progress.update("preparing", "Preparing video workflow")
         async with httpx.AsyncClient(timeout=30) as client:
+            if expansion == "heretic":
+                prompt = await rewrite_prompt("edit" if reference else "text", prompt,
+                                              [reference] if reference else [], client, COMFY_URL,
+                                              progress=progress, video_seconds=duration)
+                prompt = video_loras.with_triggers(prompt, triggers)
+                if blocked_match(prompt):
+                    raise ValueError("Expanded video prompt blocked by an admin rule.")
+                progress.expanded_prompt = prompt
             reference_name = None
             if reference:
                 response = await client.post(f"{COMFY_URL}/upload/image", files={
@@ -806,7 +814,7 @@ async def render_video(prompt, duration, layout, reference, lora, strength, dest
                 response.raise_for_status()
                 upload = response.json()
                 reference_name = "/".join(filter(None, (upload.get("subfolder"), upload["name"])))
-            workflow = build_video_workflow(prompt, duration, layout, reference_name, lora, strength)
+            workflow = build_video_workflow(prompt, duration, layout, reference_name, adapters, quality)
             info = await comfy_get(client, f"{COMFY_URL}/object_info", job=progress)
             info.raise_for_status()
             validate_workflow(workflow, info.json())
@@ -853,11 +861,7 @@ async def videos(request: Request, image_id: str = ""):
         upload_field = (f'<input type="hidden" name="image_id" value="{ref_id}">'
                         f'<p>Using <a href="/image/{ref_id}">your selected gallery image</a> as the start frame. '
                         '<a href="/videos">Remove</a></p>')
-    lora_controls = ""
-    if VIDEO_LORAS:
-        options = "".join(f'<option>{html.escape(name)}</option>' for name in VIDEO_LORAS)
-        lora_controls = (f'<label>LoRA<select name="lora"><option value="">None</option>{options}</select></label>'
-                         '<label>LoRA strength<input type="number" name="strength" value="1" min="0" max="2" step="0.05"></label>')
+    lora_controls = video_loras.controls(video_loras.catalog(db))
     clips = "".join(
         f'<article><video controls preload="none" style="width:100%" src="/videos/{row["id"]}/file"></video>'
         f'<p>{html.escape(row["prompt"][:160])}</p>'
@@ -871,7 +875,20 @@ async def videos(request: Request, image_id: str = ""):
 <input type="hidden" name="csrf_token" value="{token}">
 <label>Description<textarea name="prompt" rows="4" required maxlength="{MAX_PROMPT_CHARS}"></textarea></label>
 {upload_field}
-<label>Length<select name="duration"><option value="3">3 seconds</option><option value="5">5 seconds</option></select></label>
+<label>Prompt expansion<select name="prompt_expansion"><option value="off">Off</option>
+<option value="heretic">Heretic · movement, camera and sound</option></select></label>
+<details id="expanded-prompt-panel" hidden><summary>Expanded video description</summary><pre id="expanded-prompt-text" style="white-space:pre-wrap"></pre></details>
+<label>Length<select name="duration">{''.join(f'<option value="{n}">{n} seconds</option>' for n in DURATIONS)}</select></label>
+<label>Resolution<select name="quality"><option value="standard">Standard · 640 × 384 / square 512</option>
+<option value="detail">High detail · 960 × 544 / square 736 (up to 8 seconds)</option></select></label>
+<p class="muted">Portrait swaps width and height. Longer clips and higher resolutions take more GPU time.</p>
+<script>
+const durationPicker=document.querySelector('[name="duration"]');
+document.querySelector('[name="quality"]').onchange=function() {{
+  for (const option of durationPicker.options) option.disabled=this.value==='detail' && Number(option.value)>8;
+  if (this.value==='detail' && Number(durationPicker.value)>8) durationPicker.value='8';
+}};
+</script>
 <label>Aspect ratio<select name="layout"><option value="landscape">Landscape</option>
 <option value="portrait">Portrait</option><option value="square">Square</option></select></label>
 {lora_controls}<button id="generation-submit">Generate</button>
@@ -885,7 +902,7 @@ async def create_video_job(
     request: Request, prompt: str = Form(...), csrf_token: str = Form(...),
     generation_job_id: str = Form(...), layout: str = Form("landscape"), duration: int = Form(3),
     start_image: UploadFile | None = File(None), image_id: str = Form(""),
-    lora: str = Form(""), strength: float = Form(1.0),
+    quality: str = Form("standard"), prompt_expansion: str = Form("off"),
 ):
     try:
         if not VIDEO_ENABLED:
@@ -895,14 +912,20 @@ async def create_video_job(
             return JSONResponse({"error": "Sign in again before generating."}, status_code=401)
         verify_csrf(request, csrf_token)
         prompt = prompt.strip()
+        if not prompt:
+            raise ValueError("Enter a video description.")
+        adapters, triggers = video_loras.selection(video_loras.catalog(db), await request.form())
+        prompt = video_loras.with_triggers(prompt, triggers)
+        if quality not in {"standard", "detail"} or (quality == "detail" and duration > 8):
+            raise ValueError("Choose standard resolution for videos longer than 8 seconds.")
+        if prompt_expansion not in {"off", "heretic"}:
+            raise ValueError("Unsupported video prompt expansion.")
         has_upload = bool(start_image and start_image.filename)
         policy_error = check_policy("edit" if has_upload or image_id else "text", prompt)
         if policy_error:
             raise ValueError(policy_error)
-        if duration not in {3, 5} or layout not in VIDEO_SIZES:
+        if duration not in DURATIONS or layout not in VIDEO_SIZES:
             raise ValueError("Choose a supported video length and aspect ratio.")
-        if (lora and lora not in VIDEO_LORAS) or not 0 <= strength <= 2:
-            raise ValueError("Choose a configured video LoRA with a strength between 0 and 2.")
         if has_upload and image_id:
             raise ValueError("Choose one start image.")
         existing = JOBS.get(generation_job_id, user["id"]) or JOBS.active(user["id"])
@@ -931,7 +954,8 @@ async def create_video_job(
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 temporary = dest.with_suffix(".part")
                 try:
-                    await render_video(prompt, duration, layout, reference, lora, strength, temporary, progress)
+                    await render_video(prompt, duration, layout, reference, adapters, temporary, progress,
+                                       quality=quality, expansion=prompt_expansion, triggers=triggers)
                     temporary.replace(dest)
                     try:
                         with db() as conn:
@@ -1044,3 +1068,5 @@ async def internal_generation_status(request: Request):
 
 install_lora_routes(app, db=db, current_user=current_user, csrf=csrf, verify_csrf=verify_csrf,
                     page=page, comfy_url=COMFY_URL, api_authorized=discord_jobs_authorized)
+
+video_loras.install(app, db, current_user, csrf, verify_csrf, set_setting, page)

@@ -5,3 +5,5 @@ python-multipart>=0.0.20,<1
 itsdangerous>=2.2,<3
 pillow>=11,<13
 websockets==15.0.1
+safetensors>=0.5,<1
+numpy>=2,<3
